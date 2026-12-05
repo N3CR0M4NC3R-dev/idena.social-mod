@@ -99,6 +99,19 @@ function eventsOf(receipt, name) {
         .map((event) => event.args);
 }
 
+// The blocks recorded in an index ('h:', or 'r:' for reports), as numbers, in key order.
+async function activityBlocks(contract, map = 'h:') {
+    const result = await provider.Contract.doRequest({ method: 'contract_iterateMap', params: [contract, map, null, 'string', 'hex', 1000] });
+    const items = result.items || [];
+    for (const item of items) {
+        expect(item.key).toMatch(/^\d{12}$/);
+        expect(item.value).toBe('0x01');
+    }
+    return items.map((item) => Number(item.key));
+}
+
+const isIncreasing = (numbers) => numbers.every((number, index) => index === 0 || number > numbers[index - 1]);
+
 async function readMap(contract, prefix, key) {
     try {
         return JSON.parse(await provider.Contract.readMap(contract, prefix, hexOf(key), 'string'));
@@ -129,7 +142,7 @@ async function readStakeEpoch(contract, address) {
 }
 
 const seed = (contract, key, value) => provider.Chain.setContractData(contract, key, JSON.stringify(value), 'string');
-const seedTransactionBan = (contract, hash) => seed(contract, `t:${hash}`, { moderator: randomAddress(), epoch: EPOCH, reason: '' });
+const seedTransactionBan = (contract, hash) => seed(contract, `t:${hash}`, { moderator: randomAddress(), epoch: EPOCH });
 const seedBan = (contract, address, ban) =>
     seed(contract, `b:${address}`, {
         moderator: randomAddress(),
@@ -192,6 +205,14 @@ describe('release build: no identity has 1M stake', () => {
         expect(await readStakeEpoch(contract, god)).toBeNull();
     });
 
+    it('records no block for an action the contract refused', async () => {
+        // Refused in the stake check's callback: the transaction succeeds, but no event is emitted.
+        const receipt = await call(contract, 'ban', { address: randomAddress() });
+        expect(errorsOf(receipt)).toContainEqual(expect.stringContaining('only moderators can ban'));
+        expect(await activityBlocks(contract)).toEqual([]);
+        expect(await activityBlocks(contract, 'r:')).toEqual([]);
+    });
+
     it('rejects moderation by an address that is neither staked nor vouched', async () => {
         const target = randomAddress();
 
@@ -226,14 +247,68 @@ describe('release build: no identity has 1M stake', () => {
             expect(u32Of(args[4])).toBe(EPOCH + 3);
             expect(textOf(args[5])).toBe('spam');
 
-            expect(await readMap(contract, 'b:', target)).toEqual({
+            const ban = await readMap(contract, 'b:', target);
+            expect(ban).toEqual({
                 moderator: god,
                 epoch: EPOCH,
                 permanent: false,
                 endEpoch: EPOCH + 3,
                 reason: 'spam',
+                since: expect.any(Number),
+                bannedAt: expect.any(Number),
             });
+            // A new ban starts its own run.
+            expect(ban.bannedAt).toBeGreaterThan(0);
+            expect(ban.since).toBe(ban.bannedAt);
             expect(await isBanned(contract, target)).toBe(true);
+        });
+
+        it('keeps the start of a ban it replaces while still in effect', async () => {
+            const target = randomAddress();
+            // The runner's clock starts near 0, so its blocks' times are small numbers, but always above 1.
+            await seedBan(contract, target, { endEpoch: EPOCH + 5, since: 1, bannedAt: 1 });
+
+            const receipt = await call(contract, 'ban', { address: target, epochs: 10 });
+            expect(errorsOf(receipt)).toEqual([]);
+
+            const ban = await readMap(contract, 'b:', target);
+            expect(ban.since).toBe(1);
+            expect(ban.bannedAt).toBeGreaterThan(1);
+            expect(ban.endEpoch).toBe(EPOCH + 10);
+        });
+
+        it('starts a new run when the ban it replaces has expired', async () => {
+            const target = randomAddress();
+            // Ended at epoch 0, so expired in epoch 0.
+            await seedBan(contract, target, { endEpoch: EPOCH, since: 1, bannedAt: 1 });
+
+            const receipt = await call(contract, 'ban', { address: target, epochs: 1 });
+            expect(errorsOf(receipt)).toEqual([]);
+
+            const ban = await readMap(contract, 'b:', target);
+            expect(ban.bannedAt).toBeGreaterThan(1);
+            expect(ban.since).toBe(ban.bannedAt);
+        });
+
+        it('records the block of every moderation event, once per block', async () => {
+            const target = randomAddress();
+            const hash = randomHash();
+
+            await call(contract, 'ban', { address: target, epochs: 2 });
+            await call(contract, 'unban', { address: target });
+            await call(contract, 'banTransaction', { hash });
+            await call(contract, 'unbanTransaction', { hash });
+            // A batch emits an event per transaction, all in one block.
+            await call(contract, 'banTransactions', { hashes: [randomHash(), randomHash(), randomHash()] });
+            await call(contract, 'report', { address: randomAddress(), reason: 'spam' });
+            await call(contract, 'reportTransaction', { hash: randomHash(), reason: 'spam' });
+
+            // Reports are indexed apart.
+            const blocks = await activityBlocks(contract);
+            const reportBlocks = await activityBlocks(contract, 'r:');
+            expect(blocks).toHaveLength(5);
+            expect(reportBlocks).toHaveLength(2);
+            expect(isIncreasing([...blocks, ...reportBlocks])).toBe(true);
         });
 
         it('bans permanently when no epochs are given', async () => {
@@ -274,7 +349,8 @@ describe('release build: no identity has 1M stake', () => {
             expect(args[1]).toBe(god);
             expect(u16Of(args[2])).toBe(EPOCH);
             expect(textOf(args[3])).toBe('spam');
-            expect(await readMap(contract, 't:', hash)).toEqual({ moderator: god, epoch: EPOCH, reason: 'spam' });
+            // The reason is only in the event.
+            expect(await readMap(contract, 't:', hash)).toEqual({ moderator: god, epoch: EPOCH });
             expect(await isTransactionBanned(contract, hash)).toBe(true);
 
             receipt = await call(contract, 'banTransaction', { hash });
@@ -312,7 +388,7 @@ describe('release build: no identity has 1M stake', () => {
                 expect(args[1]).toBe(god);
                 expect(textOf(args[3])).toBe('ban evasion');
             }
-            expect(await readMap(contract, 't:', first)).toEqual({ moderator: god, epoch: EPOCH, reason: 'ban evasion' });
+            expect(await readMap(contract, 't:', first)).toEqual({ moderator: god, epoch: EPOCH });
             expect(await isTransactionBanned(contract, second)).toBe(true);
             expect(await readMap(contract, 't:', alreadyBanned)).toEqual(earlierBan);
         });
@@ -666,6 +742,19 @@ describe('test build: every identity counts as a 1M+ staker', () => {
         expect(identityLookupsOf(receipt)).toBe(0);
     });
 
+    it('records the blocks of vouches, withdrawals and revocations', async () => {
+        const target = randomAddress();
+
+        await call(contract, 'vouch', { address: target });
+        await call(contract, 'withdrawVouch', { address: target });
+        await call(contract, 'vouch', { address: target });
+        await call(contract, 'revokeVouches', { address: target });
+
+        const blocks = await activityBlocks(contract);
+        expect(blocks).toHaveLength(4);
+        expect(isIncreasing(blocks)).toBe(true);
+    });
+
     it('lists who vouched for an address', async () => {
         const target = randomAddress();
         const other = randomAddress();
@@ -686,7 +775,8 @@ describe('test build: every identity counts as a 1M+ staker', () => {
         // A maximum-length reason also checks the default gas covers the callback.
         let receipt = await call(contract, 'banTransaction', { hash, reason: '漢'.repeat(93) });
         expect(errorsOf(receipt)).toEqual([]);
-        expect((await readMap(contract, 't:', hash)).reason).toBe('漢'.repeat(93));
+        expect(textOf(eventsOf(receipt, 'banTransaction')[0][3])).toBe('漢'.repeat(93));
+        expect(await readMap(contract, 't:', hash)).toEqual({ moderator: god, epoch: EPOCH });
 
         receipt = await call(contract, 'unbanTransaction', { hash, reason: '漢'.repeat(93) });
         expect(errorsOf(receipt)).toEqual([]);

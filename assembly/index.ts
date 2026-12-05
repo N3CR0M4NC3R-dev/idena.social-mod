@@ -25,12 +25,12 @@ const MAX_BAN_EPOCHS: u32 = 65_535;
 // In UTF-8 bytes, which bounds storage and the gas the callbacks need.
 const MAX_REASON_BYTES: i32 = 280;
 
-// Transactions one banTransactions call can ban. A full batch with maximum-length reasons uses about 130M wasm gas,
-// roughly a quarter of a block.
+// Transactions one banTransactions call can ban. A full batch with maximum-length reasons uses about 72M wasm gas,
+// roughly a seventh of a block.
 const MAX_TRANSACTION_BATCH: i32 = 100;
 // Callback gas per transaction in a banTransactions batch, on top of DEFAULT_CALLBACK_GAS: about 1.5 times what a ban
-// with a maximum-length reason uses. Most of it is writing the reason, which is stored with every banned transaction.
-const GAS_PER_BATCHED_BAN: u32 = 2_000_000;
+// with a maximum-length reason uses (about 720,000: the reason goes in every banTransaction event).
+const GAS_PER_BATCHED_BAN: u32 = 1_100_000;
 
 const IDENTITY_PROMISE_GAS: u32 = 20_000;
 // Covers every callback with room to spare, except that vouching for or revoking an address costs about 60k more per
@@ -46,13 +46,19 @@ class Ban {
     permanent: bool = false;
     endEpoch: u32 = 0;
     reason: string = '';
+    // Block timestamps, in unix seconds (u32, which the JSON keeps a number; an i64 becomes a string). `since` is when
+    // the current uninterrupted ban started: a ban that replaces one still in effect keeps it, so a client reading only
+    // this record can tell which of the address's content was made during the ban. `bannedAt` is when this ban was made.
+    since: u32 = 0;
+    bannedAt: u32 = 0;
 }
 
-// Stored under 't:<transaction hash>'. Lasts until a moderator unbans the transaction.
+// Stored under 't:<transaction hash>'. Lasts until a moderator unbans the transaction. The reason is only in the
+// banTransaction event: storing it with every banned transaction was most of what a ban cost, and made the map (which
+// clients read in full) grow with every reason.
 class TransactionBan {
     moderator: string = '';
     epoch: u16 = 0; // epoch it was issued in
-    reason: string = '';
 }
 
 class BanArgs {
@@ -94,6 +100,12 @@ class ReportTransactionArgs {
     hash: string = '';
     reason: string = '';
 }
+
+// The blocks events were emitted in, keyed by block number as BLOCK_KEY_DIGITS zero-padded decimal digits so that keys
+// sort in block order. The value is always 1. contract_iterateMap lists them, so a client finds every block whose
+// receipts hold this contract's events without an indexer or walking the chain (see the README, "Reading history").
+// Reports, which anyone can send cheaply, are indexed apart, so a client that doesn't need them never reads them.
+const BLOCK_KEY_DIGITS: i32 = 12;
 
 // Lowercase 0x hex, the form every map key takes.
 function toKey(bytes: Uint8Array): string {
@@ -204,6 +216,34 @@ const vouchRecords = PersistentMap.withStringPrefix<string, u8>('p:');
 // The epoch an identity lookup last found each address with MODERATOR_STAKE. For the rest of that epoch it moderates
 // without a lookup. Only stakers are stored: stake can be added at any time, so a failed check isn't remembered.
 const stakeEpochs = PersistentMap.withStringPrefix<string, u16>('s:');
+// See BLOCK_KEY_DIGITS: the blocks of every event except reports, and the blocks of reports.
+const activityBlocks = PersistentMap.withStringPrefix<string, u8>('h:');
+const reportBlocks = PersistentMap.withStringPrefix<string, u8>('r:');
+
+// The block this invocation last recorded in each index, so that a call or callback emitting several events (a batch)
+// writes its block once.
+let recordedActivityBlock: u64 = 0;
+let recordedReportBlock: u64 = 0;
+
+// Emits an event and records its block in `activityBlocks`. Every event except reports goes through here.
+function emit(name: string, args: Bytes[]): void {
+    const block = Context.blockNumber();
+    if (recordedActivityBlock != block) {
+        recordedActivityBlock = block;
+        activityBlocks.set(block.toString().padStart(BLOCK_KEY_DIGITS, '0'), 1);
+    }
+    Host.emitEvent(name, args);
+}
+
+// Emits a report event and records its block in `reportBlocks`.
+function emitReport(name: string, args: Bytes[]): void {
+    const block = Context.blockNumber();
+    if (recordedReportBlock != block) {
+        recordedReportBlock = block;
+        reportBlocks.set(block.toString().padStart(BLOCK_KEY_DIGITS, '0'), 1);
+    }
+    Host.emitEvent(name, args);
+}
 
 export class IdenaSocialMod {
     // The class keeps no fields (see the maps above). The constructor is what makes the SDK export `deploy`.
@@ -359,7 +399,7 @@ export class IdenaSocialMod {
         const target = parseAddress(args.address);
         util.assert(target != caller, 'cannot report yourself');
         this.requireReport(caller, args.reason);
-        Host.emitEvent('report', [target.toBytes(), caller.toBytes(), Bytes.fromString(args.reason)]);
+        emitReport('report', [target.toBytes(), caller.toBytes(), Bytes.fromString(args.reason)]);
     }
 
     // Reports a transaction (a post, reply, message or any other idena.social action) by its hash, like `report`.
@@ -367,7 +407,7 @@ export class IdenaSocialMod {
         const caller = Context.caller();
         const hash = parseTransactionHash(args.hash);
         this.requireReport(caller, args.reason);
-        Host.emitEvent('reportTransaction', [hash, caller.toBytes(), Bytes.fromString(args.reason)]);
+        emitReport('reportTransaction', [hash, caller.toBytes(), Bytes.fromString(args.reason)]);
     }
 
     // Makes `address` a moderator for as long as at least one vouch for it remains. Only stakers can vouch, and each
@@ -408,7 +448,7 @@ export class IdenaSocialMod {
         this.setList(vouchers, targetKey, targetVouchers);
         // With the vouch record gone, currentVouches leaves the target out.
         this.setList(vouchesGiven, toKey(caller), this.currentVouches(caller));
-        Host.emitEvent('vouchWithdrawn', [target.toBytes(), caller.toBytes(), Bytes.fromU32(addressCount(targetVouchers))]);
+        emit('vouchWithdrawn', [target.toBytes(), caller.toBytes(), Bytes.fromU32(addressCount(targetVouchers))]);
     }
 
     // Removes every vouch for `address`, whoever made them, which frees those vouchers' slots. Only stakers can do this.
@@ -508,14 +548,19 @@ export class IdenaSocialMod {
 
     private applyBan(target: Address, moderator: Address, epochs: u32, reason: string): void {
         const epoch = Context.epoch();
+        const now = u32(Context.blockTimestamp());
+        const targetKey = toKey(target);
+        const previous = bans.get(targetKey, new Ban());
         const ban = new Ban();
         ban.moderator = toKey(moderator);
         ban.epoch = epoch;
         ban.permanent = epochs == 0;
         ban.endEpoch = epochs == 0 ? 0 : u32(epoch) + epochs;
         ban.reason = reason;
-        bans.set(toKey(target), ban);
-        Host.emitEvent('ban', [
+        ban.since = isBanActive(previous) ? previous.since : now;
+        ban.bannedAt = now;
+        bans.set(targetKey, ban);
+        emit('ban', [
             target.toBytes(),
             moderator.toBytes(),
             Bytes.fromU16(ban.epoch),
@@ -532,7 +577,7 @@ export class IdenaSocialMod {
         const targetKey = toKey(target);
         const targetVouchers = withAddress(vouchers.get(targetKey, new Uint8Array(0)), voucher);
         vouchers.set(targetKey, targetVouchers);
-        Host.emitEvent('vouch', [target.toBytes(), voucher.toBytes(), Bytes.fromU32(addressCount(targetVouchers))]);
+        emit('vouch', [target.toBytes(), voucher.toBytes(), Bytes.fromU32(addressCount(targetVouchers))]);
     }
 
     private applyRevokeVouches(target: Address, staker: Address): void {
@@ -543,16 +588,15 @@ export class IdenaSocialMod {
             vouchRecords.delete(vouchKey(target, addressAt(targetVouchers, i)));
         }
         vouchers.delete(targetKey);
-        Host.emitEvent('vouchesRevoked', [target.toBytes(), staker.toBytes(), Bytes.fromU32(revoked)]);
+        emit('vouchesRevoked', [target.toBytes(), staker.toBytes(), Bytes.fromU32(revoked)]);
     }
 
     private applyTransactionBan(hash: Bytes, moderator: Address, reason: string): void {
         const ban = new TransactionBan();
         ban.moderator = toKey(moderator);
         ban.epoch = Context.epoch();
-        ban.reason = reason;
         transactionBans.set(toKey(hash), ban);
-        Host.emitEvent('banTransaction', [hash, moderator.toBytes(), Bytes.fromU16(ban.epoch), Bytes.fromString(reason)]);
+        emit('banTransaction', [hash, moderator.toBytes(), Bytes.fromU16(ban.epoch), Bytes.fromString(reason)]);
     }
 
     // Bans each 32-byte hash in `hashes` that isn't banned already.
@@ -565,11 +609,11 @@ export class IdenaSocialMod {
 
     private applyTransactionUnban(hash: Bytes, moderator: Address, reason: string): void {
         transactionBans.delete(toKey(hash));
-        Host.emitEvent('unbanTransaction', [hash, moderator.toBytes(), Bytes.fromString(reason)]);
+        emit('unbanTransaction', [hash, moderator.toBytes(), Bytes.fromString(reason)]);
     }
 
     private applyUnban(target: Address, moderator: Address, reason: string): void {
         bans.delete(toKey(target));
-        Host.emitEvent('unban', [target.toBytes(), moderator.toBytes(), Bytes.fromString(reason)]);
+        emit('unban', [target.toBytes(), moderator.toBytes(), Bytes.fromString(reason)]);
     }
 }
